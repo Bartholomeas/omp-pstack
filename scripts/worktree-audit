@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Enrich the upstream pstack audit with OMP activity. Never remove worktrees."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+def activity(root, main, paths):
+    latest = dict.fromkeys(paths, 0)
+    # OMP's directory names can be hashed. Read only the title/session headers
+    # outside this project, never the messages from unrelated sessions.
+    if not root.is_dir():
+        return latest
+    pattern = re.compile(rb'(' + b'|'.join(re.escape(os.fsencode(p)) for p in paths) + rb')(?=/|")')
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        for name in names:
+            file = Path(folder, name)
+            if file.suffix != '.jsonl' or name == 'changes.jsonl' or file.is_symlink():
+                continue
+            stamp = file.stat().st_mtime
+            with file.open('rb') as stream:
+                line = stream.readline(65536)
+                if not line.strip():
+                    continue
+                header = json.loads(line)
+                if header.get('type') == 'title':
+                    header = json.loads(stream.readline(65536))
+                if header.get('type') != 'session' or not header.get('cwd'):
+                    continue
+                cwd = Path(header['cwd']).resolve()
+                owner = next((p for p in paths if cwd.is_relative_to(p)), None)
+                if owner:
+                    latest[owner] = max(latest[owner], stamp)
+                if owner or cwd.is_relative_to(main):
+                    for line in stream:
+                        for hit in pattern.finditer(line):
+                            path = Path(os.fsdecode(hit[1]))
+                            latest[path] = max(latest[path], stamp)
+    return latest
+
+def fail(error):
+    raise error
+
+def audit():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('-b', '--base')
+    parser.add_argument('repo', nargs='?', default='.')
+    args = parser.parse_args()
+    script = Path.home()/'.agents/skills/poteto-mode/scripts/worktree-audit.sh'
+    cmd = [script] + (['-b', args.base] if args.base else []) + [Path(args.repo).resolve()]
+    report = subprocess.check_output(cmd, text=True).splitlines()
+    heading, columns, *rows = report
+    if columns.split('\t')[-3:] != ['LAST_CHAT','BUCKET','WORKTREE']:
+        raise ValueError('Unknown pstack report format')
+    raw = subprocess.check_output(['git','-C',args.repo,'worktree','list','--porcelain','-z'])
+    main, *paths = [Path(os.fsdecode(x[9:])).resolve() for x in raw.split(b'\0') if x.startswith(b'worktree ')]
+    data = [row.split('\t') for row in rows]
+    if any(len(r)!=9 for r in data) or sorted(Path(r[-1]) for r in data)!=sorted(paths):
+        raise ValueError('Incomplete upstream report. Check worktree paths manually.')
+    root = Path(os.getenv('OMP_SESSIONS_DIR', Path.home()/'.omp/agent/sessions'))
+    if paths:
+        latest = activity(root, main, sorted(paths, key=lambda p: -len(p.parts)))
+    print(heading, columns, sep='\n')
+    for row in data:
+        stamp = latest[Path(row[-1])]
+        if stamp:
+            row[6] = max(row[6], datetime.date.fromtimestamp(stamp).isoformat())
+            if time.time()-stamp < 5*86400 and row[7] in ('safe','review'):
+                row[7] = 'verify-recent-chat'
+        print(*row, sep='\t')
+
+if __name__ == '__main__':
+    try:
+        audit()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f'Audit incomplete: {error}. Do not prune.')
